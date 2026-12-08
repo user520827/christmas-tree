@@ -369,9 +369,12 @@
             loadPredefinedImages();
             setupPostProcessing();
             setupEvents();
-            initMediaPipe().catch(() => {});
-            // 移动端不自动申请摄像头：一进页面就弹权限很打扰，改为点「开启手势」再申请
-            if (!isMobileDevice()) startCameraSimple();
+            // 桌面端保持原行为：自动加载模型 + 自动申请摄像头
+            // 手机端改为点「开启手势」再加载，避免一进页面就下载 13MB 模型拖慢首屏
+            if (!isMobileDevice()) {
+                ensureMediaPipe();
+                startCameraSimple();
+            }
             
             const loader = document.getElementById('loader');
             loader.style.opacity = 0;
@@ -986,6 +989,21 @@
                 }).finally(() => { cameraStarting = false; });
             }
         }
+        let mediaPipeLoading = false;
+        async function ensureMediaPipe() {
+            // 模型只加载一次；失败时把原因写到左下角提示，不再静默吞掉
+            if (handLandmarker || mediaPipeLoading) return;
+            mediaPipeLoading = true;
+            try {
+                await initMediaPipe();
+            } catch (e) {
+                console.warn("手部模型加载失败：", e);
+                debugInfo.innerText = "手部模型加载失败：" + (e && e.message ? e.message : e) + "（请刷新页面重试）";
+            } finally {
+                mediaPipeLoading = false;
+            }
+        }
+
         async function initMediaPipe() {
             // 只加载手部识别模型，不再单独申请摄像头。
             // 摄像头只由 startCameraSimple() 申请一次，避免弹两次授权窗。
@@ -1107,13 +1125,14 @@
             if (retryBtn) {
                 if (isMobileDevice()) retryBtn.textContent = '开启手势';
                 retryBtn.addEventListener('click', () => {
+                    ensureMediaPipe();
                     const sel = document.getElementById('camera-select');
                     const id = sel && sel.value ? sel.value : undefined;
                     startCameraSimple(id);
                 });
             }
             const camSel = document.getElementById('camera-select');
-            if (camSel) camSel.addEventListener('change', () => startCameraSimple(camSel.value));
+            if (camSel) camSel.addEventListener('change', () => { ensureMediaPipe(); startCameraSimple(camSel.value); });
             const scatterBtn = document.getElementById('scatter-btn');
             if (scatterBtn) scatterBtn.addEventListener('click', () => { STATE.mode = 'SCATTER'; STATE.focusTarget = null; });
             const treeBtn = document.getElementById('tree-btn');
