@@ -214,6 +214,23 @@
     
     <style>
         /* 本地部署：原 Google Fonts 在线引用已移除（无法访问），改用系统衬线字体回退 */
+
+        /* 移动端适配：控件从右上角浮动改为顶部竖排，避免遮挡标题和溢出屏幕 */
+        @media (max-width: 820px), (pointer: coarse) {
+            #ui-layer { padding-top: 10px; padding-left: 8px; padding-right: 8px; }
+            #ui-layer h1 { font-size: 22px !important; letter-spacing: 3px !important; margin: 0 0 8px !important; }
+            .controls-wrapper { position: static; top: auto; right: auto; left: auto; width: 100%; align-items: stretch; gap: 6px; }
+            .btn-group { flex-wrap: wrap; gap: 6px; justify-content: center; }
+            .upload-btn { flex: 1 1 auto; min-width: 0; padding: 12px 6px; font-size: 12px; letter-spacing: 1px; }
+            #camera-select { flex: 1 1 100%; min-width: 0 !important; padding: 10px 6px; font-size: 12px; }
+            .hint-text { font-size: 9px; text-align: center; margin-top: 2px; }
+            .hint-text.tiny { display: none; }
+            #folder-label { display: none !important; }
+            #webcam-wrapper { width: 108px; height: 81px; left: 8px; bottom: 8px; }
+            #debug-info { font-size: 8px; line-height: 1.2; padding: 1px 3px; }
+            #preview-panel { width: 108px; max-height: 20vh; right: 8px; bottom: 8px; padding: 6px; }
+            #preview-title { font-size: 9px; }
+        }
     </style>
 
     <script type="importmap">
@@ -244,7 +261,7 @@
         
         <div class="controls-wrapper">
             <div class="btn-group">
-                <label class="upload-btn">
+                <label class="upload-btn" id="folder-label">
                     选择文件夹
                     <input type="file" id="folder-input" webkitdirectory directory multiple>
                 </label>
@@ -266,7 +283,7 @@
             </div>
             <div class="hint-text" id="music-name">未选择音乐</div>
             <div class="hint-text">用“选择文件夹”一次加载全部照片</div>
-            <div class="hint-text" style="opacity: 0.7; font-size: 8px;">或把照片放在“./images/”里（1.jpg - 30.jpg）</div>
+            <div class="hint-text tiny" style="opacity: 0.7; font-size: 8px;">或把照片放在“./images/”里（1.jpg - 30.jpg）</div>
         </div>
     </div>
 
@@ -353,7 +370,8 @@
             setupPostProcessing();
             setupEvents();
             initMediaPipe().catch(() => {});
-            startCameraSimple();
+            // 移动端不自动申请摄像头：一进页面就弹权限很打扰，改为点「开启手势」再申请
+            if (!isMobileDevice()) startCameraSimple();
             
             const loader = document.getElementById('loader');
             loader.style.opacity = 0;
@@ -915,6 +933,10 @@
             }
         }
 
+        function isMobileDevice() {
+            return matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(navigator.userAgent || '');
+        }
+
         let cameraStarting = false;
         function startCameraSimple(deviceId) {
             // 只允许一个摄像头请求在跑，防止重复弹授权窗
@@ -922,7 +944,9 @@
             if (video && video.srcObject && !deviceId) return;
             cameraStarting = true;
             video = document.getElementById('webcam');
-            const constraints = { video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'user' } };
+            // 移动端降分辨率，减轻手部识别的算力压力
+            const size = { width: { ideal: 640 }, height: { ideal: 480 } };
+            const constraints = { video: deviceId ? { deviceId: { exact: deviceId }, ...size } : { facingMode: 'user', ...size } };
             if (navigator.mediaDevices?.enumerateDevices) {
                 navigator.mediaDevices.enumerateDevices().then(devices => {
                     const cams = devices.filter(d => d.kind === 'videoinput');
@@ -966,30 +990,48 @@
             // 只加载手部识别模型，不再单独申请摄像头。
             // 摄像头只由 startCameraSimple() 申请一次，避免弹两次授权窗。
             video = document.getElementById('webcam');
+            debugInfo.innerText = "手部模型加载中…（约 13MB，首次较慢）";
             const vision = await FilesetResolver.forVisionTasks(
                 "./"
             );
-            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            const options = (delegate) => ({
                 baseOptions: {
                     modelAssetPath: `./hand_landmarker.task`,
-                    delegate: "GPU"
+                    delegate: delegate
                 },
                 runningMode: "VIDEO",
                 numHands: 1
             });
+            try {
+                handLandmarker = await HandLandmarker.createFromOptions(vision, options("GPU"));
+            } catch (gpuErr) {
+                // 很多手机浏览器拿不到 WebGL2 加速，GPU 委托会直接失败，降级到 CPU 才能出手势
+                console.warn("GPU 委托不可用，降级到 CPU：", gpuErr);
+                debugInfo.innerText = "GPU 不可用，正在用 CPU 模式加载…";
+                handLandmarker = await HandLandmarker.createFromOptions(vision, options("CPU"));
+            }
             debugInfo.innerText = "手部模型已加载，请伸出手。";
         }
 
         let lastVideoTime = -1;
-        async function predictWebcam() {
+        let lastDetectAt = 0;
+        async function predictWebcam(ts) {
+            requestAnimationFrame(predictWebcam);
+            // 限流到约 15fps，手机上满帧跑 detectForVideo 会卡顿甚至卡死
+            if (typeof ts === 'number') {
+                if (ts - lastDetectAt < 65) return;
+                lastDetectAt = ts;
+            }
+            if (!handLandmarker || !video || video.readyState < 2) return;
             if (video.currentTime !== lastVideoTime) {
                 lastVideoTime = video.currentTime;
-                if (handLandmarker) {
+                try {
                     const result = handLandmarker.detectForVideo(video, performance.now());
                     processGestures(result);
+                } catch (e) {
+                    debugInfo.innerText = "识别出错：" + (e && e.message ? e.message : e);
                 }
             }
-            requestAnimationFrame(predictWebcam);
         }
 
         // 修复核心：使用相对比例而非绝对距离
@@ -1062,11 +1104,14 @@
             document.getElementById('music-btn').addEventListener('click', toggleMusic);
             document.getElementById('folder-input').addEventListener('change', handleImageUpload);
             const retryBtn = document.getElementById('retry-camera-btn');
-            if (retryBtn) retryBtn.addEventListener('click', () => {
-                const sel = document.getElementById('camera-select');
-                const id = sel && sel.value ? sel.value : undefined;
-                startCameraSimple(id);
-            });
+            if (retryBtn) {
+                if (isMobileDevice()) retryBtn.textContent = '开启手势';
+                retryBtn.addEventListener('click', () => {
+                    const sel = document.getElementById('camera-select');
+                    const id = sel && sel.value ? sel.value : undefined;
+                    startCameraSimple(id);
+                });
+            }
             const camSel = document.getElementById('camera-select');
             if (camSel) camSel.addEventListener('change', () => startCameraSimple(camSel.value));
             const scatterBtn = document.getElementById('scatter-btn');
@@ -1078,7 +1123,8 @@
                 const photos = particleSystem.filter(p => p.type === 'PHOTO');
                 if (photos.length) { STATE.mode = 'FOCUS'; STATE.focusTarget = photos[Math.floor(Math.random()*photos.length)].mesh; }
             });
-            window.addEventListener('mousemove', (e) => {
+            // pointermove 同时覆盖鼠标和手指拖动，手机上不接摄像头也能让树跟随手指
+            window.addEventListener('pointermove', (e) => {
                 const nx = (e.clientX / window.innerWidth - 0.5) * 2;
                 const ny = (e.clientY / window.innerHeight - 0.5) * 2;
                 STATE.hand.x = nx;
